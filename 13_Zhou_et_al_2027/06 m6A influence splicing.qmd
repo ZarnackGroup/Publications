@@ -1,0 +1,621 @@
+---
+title: "06 m6A influence splicing"
+date: last-modified
+author: 
+    - name: You Zhou
+      url: https://github.com/Codezy99
+      affiliation: Julius-Maximilians-Universität Würzburg
+      affiliation-url: https://www.uni-wuerzburg.de/
+title-block-banner: true
+format: 
+    html:
+        theme: litera
+        self-contained: true
+        code-fold: true
+        toc: true
+        number-sections: true
+        anchor-sections: true
+    pdf:
+        toc: true
+        number-sections: true
+        self-contained: true
+execute:
+  echo: false
+  error: false
+  warning: false
+editor: 
+  markdown: 
+    wrap: 100
+---
+
+```{r}
+#| echo: false
+## library loading
+library(ggplot2)
+library(tidyverse)
+library(ggExtra)
+library(openxlsx)
+library(knitr)
+library(GenomicFeatures)
+library(GenomicRanges)
+library(gridExtra)
+library(stringr)
+library(Biostrings)
+library(ggseqlogo)
+library(DESeq2)
+library(RColorBrewer)
+library(UpSetR)
+library(cliProfiler)
+library(rtracklayer)
+library(Rsamtools)
+library(ggpointdensity)
+library(readxl)
+library(patchwork)
+library(ggpubr)
+library(purrr)
+library(forcats)
+library(ComplexHeatmap)
+library(dplyr)
+library(eulerr)
+library(ggsignif)
+library(tidyplots)
+library(gt)
+library("BSgenome.Hsapiens.UCSC.hg38")
+library("BSgenome.Mmusculus.UCSC.mm10")
+## My functions and colors
+source("/Users/codezy/Desktop/Project/homemade_functions/Function_collection.R")
+
+DRACH_color    <- "#FF7F00"
+nonDRACH_color <- "#4DAF4A"
+CDS_color      <- "#ff8c69"
+UTR3_color     <- "#377EB8"
+YTHDF2_color   <- "#FFED6F"
+m6A_color      <- "#737373" # brewer.pal(9, "Greys")[6]
+down_color     <- "#8DD3C7"
+GGAC_color     <- "#8C96C6" # brewer.pal(9, "BuPu")[6]
+WT_color       <- "#FEE08B"
+STM_color      <- "#006837"
+## To make sure the number is in 150000000 format instead of 1.5e+08
+options(scipen = 999)
+
+## set theme skin
+font_szie <- 6
+linesize <- 0.5
+lw <- 0.5
+
+theme_set(theme(
+      panel.background = element_rect(fill = "white", color = NA),
+      axis.text=element_text(size = font_szie, face="bold", color = "black"),
+      axis.title.x=element_text(size = font_szie, face="bold", color = "black"),
+      axis.title.y=element_text(size = font_szie, face="bold", angle = 90, color = "black"),
+      plot.title = element_text(size = font_szie, face="bold", color = "black"),
+      legend.text = element_text(size = font_szie, face="bold", color = "black"),
+      legend.title = element_text(size = font_szie, face="bold", color = "black"),
+      legend.position = "bottom",
+      legend.direction="horizontal",
+      axis.line = element_line(colour = "black",linewidth = lw, size = lw),
+      panel.grid.major = element_line(color = "lightgrey"),
+      axis.ticks.x = element_line(color = "black", linewidth = lw, size = lw),
+      axis.ticks.y = element_line(color = "black",linewidth = lw, size = lw)))
+
+update_geom_defaults("bar",   list(fill = m6A_color))
+update_geom_defaults("boxplot",   list(fill = m6A_color, outlier.shape = NA))
+update_geom_defaults("col",   list(fill = m6A_color))
+update_geom_defaults("vline",   list(color = "#993404", size = linesize))
+update_geom_defaults("hline",   list(color = "#993404", size = linesize))
+update_geom_defaults("abline",   list(color = "#993404", size = linesize))
+
+
+scale_fill_discrete <- function(...) {
+   scale_fill_manual(..., values = brewer.pal(9, "Set1"))
+} 
+scale_color_discrete <- function(...) {
+    scale_color_manual(..., values = brewer.pal(9, "Set1"))
+}
+grDevices::pdfFonts(Arial = grDevices::pdfFonts()[["Helvetica"]])
+basemean <- 10
+pvalue <- 0.05
+hg38 <- import.gff3("~/Desktop/Data/Annotation/Human/gencode.v45.primary_assembly.annotation.gff3")
+DRACN <- "[GAT][GA]AC[ATCG]"
+
+fix_panel_size <- function(p, panel_width = 3, panel_height = 3, unit = "cm") {
+  gt <- ggplotGrob(p)
+  pp <- gt$layout[gt$layout$name == "panel", ]
+
+  gt$widths[pp$l]  <- grid::unit(panel_width, unit)
+  gt$heights[pp$t] <- grid::unit(panel_height, unit)
+
+  gt
+}
+
+panel_width <- 3
+panel_height <- 3
+```
+
+# Introduction
+This file contains the code used to analyze MAJIQ results for alternative splicing following STM 
+treatment and YTHDC1 knockdown.
+
+---
+
+# Workflow for MAJIQ-v3
+I used the MAJIQ version 3 to analyze how different treatment affects alternative splicing. Here are 
+the workflow to run MAJIQ v3:   
+1. Mapping with `STAR 2.7.10b` used annotation version `Gencode hg38 v45`, specified parameter:     
+    `--outFilterMismatchNoverLmax 0.04 --outFilterMultimapNmax 1` 
+2. `majiq build` 
+3. `majiq psi-coverage` 
+4. `majiq deltapsi --changing-threshold 0.05`
+5. `majiq-v3 sg-coverage`   
+6. 
+```ruby
+voila --license "$LIC" modulize \
+    "$SG" \
+    "$SGC_DIR"/*.sgc \
+    "$VOILA_DIR"/*.voila \
+    -d "$OUTBASE/all_timepoints" \
+    -j 16 \
+    --probability-changing-threshold 0.9 \
+    --decomplexify-psi-threshold 0.02 \
+    --changing-between-group-dpsi 0.05 \
+    --show-all
+```
+
+```{r}
+## functions to read majiq modulizer result
+majiq_read <- function(path_majiq, prob_threshold = 0.9){
+    ## select non-Putative events and non-summary
+    files_majiq <- list.files(path_majiq, pattern = ".tsv") %>% .[!grepl("p_", .)] %>%
+        .[!. %in% c("heatmap.tsv", "other.tsv", "summary.tsv", 
+                    "junctions.tsv", "orphan_junction.tsv", "multi_exon_spanning.tsv",
+                    "mutually_exclusive.tsv")]
+    
+    ## read all files in a list
+    l <- list()
+    for (i in seq_len(length(files_majiq))) {
+        l[[i]] <- read.table(paste0(path_majiq, files_majiq[[i]]), 
+                             sep = "\t", header = T)
+        names(l)[[i]] <- gsub(".tsv", "", files_majiq[[i]])
+    }    
+    ## return the list
+    return(l)
+}
+
+majiq_summary <- function(majiq_list, comparisons, p_threshold = 0.9, psi = 0.05){
+    df <- data.frame(AS_type = "",
+                         comparison = "",
+                         Number = 0,
+                         regulation = T)
+    for (j in seq_len(length(majiq_list))) {
+        for (i in comparisons) {
+            x <- majiq_list[[j]]
+            prob_col  <- paste0(i, "_probability_changing")
+            prob_col_n <- grep(prob_col, colnames(x))
+            ## psi filtering
+            parts <- strsplit(i, "\\.")[[1]]
+            c1 <- paste0(parts[1], "_median_psi")
+            c2 <- paste0(parts[2], "_median_psi")
+
+            c1_col_n <- grep(c1, colnames(x))
+            c2_col_n <- grep(c2, colnames(x))
+
+            x <- x[which(x[,c1_col_n] > psi |
+                             x[,c2_col_n] > psi),]
+        
+            ## keep detected events for each comparison (!is.nan in prob)
+            x_tmp <- x[!is.na(x[,prob_col_n]),]
+            
+            ## keep the event with highest prob of changing for each event_id
+            x_tmp <- x_tmp[order(x_tmp[,prob_col_n], decreasing = T),]
+            
+            ## can also filter for event_id
+            x_tmp_f <- x_tmp %>% group_by(event_id) %>%
+                filter(row_number() == 1)
+            x_tmp_f$regulation <- x_tmp_f[[prob_col_n]] > p_threshold
+            reg <- table(x_tmp_f$regulation) %>% as.data.frame(.)
+            tmp <- data.frame(AS_type = names(majiq_list)[[j]],
+                         comparison = i,
+                         Number = reg$Freq,
+                         regulation = reg$Var1)
+            df <- rbind(df, tmp)
+        }
+    }
+    df <- df[-1,]
+    return(df)
+}
+```
+
+```{r}
+## plotting function
+plot_right <- function(p, panel_width = 3, panel_height = 3){
+    gt <- fix_panel_size(p, panel_width = panel_width, panel_height = panel_height)
+    grid::grid.newpage()
+    grid::grid.draw(gt)
+}
+```
+
+# MAJIQ result for all data
+
+```{r}
+path_dc1 <- "~/Desktop/Data/Julian_lab/Peter/RNAseq/DC1_DDX6_SRSF7/majiq_v3/all_comparisons/"
+
+dc1_majiq <- majiq_read(path_majiq = path_dc1)
+
+```
+
+```{r}
+#| fig-height: 12
+#| fig-width: 7
+comparisons <- c("STM.DMSO", "siDC1_DMSO.DMSO", "siDC1_STM2457.STM", "siDC1_STM2457.siDC1_DMSO",
+                 "siSRSF7_DMSO.DMSO", "siSRSF7_STM2457.STM", "siSRSF7_STM2457.siSRSF7_DMSO")
+
+dc1_sum <- majiq_summary(dc1_majiq, comparisons, p_threshold = 0.9, psi = 0)
+
+ggplot(dc1_sum, aes(y = AS_type, x = Number, fill = regulation)) + 
+    geom_col(position = "dodge") + 
+    geom_label(aes(label = Number), position = position_dodge(width = 0.9),
+               show.legend = F, size = 2.5) + 
+    facet_wrap(~comparison, ncol = 1) + 
+    theme(axis.text.x = element_text(angle = 0)) + 
+    scale_x_continuous(trans = "log2") +
+    labs(x = NULL)
+```
+
+```{r}
+l <- list()
+for (i in 1:length(unique(dc1_sum$comparison))) {
+    tmp <- unique(dc1_sum$comparison)[[i]]
+    tmp <- dc1_sum[dc1_sum$comparison == tmp,]
+    l[[i]] <- ggplot(tmp, aes(y = AS_type, x = Number, fill = regulation)) + 
+        geom_col(position = "dodge") + 
+        geom_label(aes(label = Number), position = position_dodge(width = 0.9),
+                   show.legend = F, size = 2, hjust = 0.9) + 
+        theme(axis.text.x = element_text(angle = 0)) + 
+        scale_x_continuous(trans = "log2") +
+        labs(x = NULL, y = NULL, title = unique(dc1_sum$comparison)[[i]])
+}
+lapply(l, plot_right,panel_width = 4, panel_height = 4)
+```
+
+```{r}
+#| fig-height: 9
+#| fig-width: 7
+ggplot(dc1_sum[dc1_sum$regulation == T,], aes(x = AS_type, y = Number)) + 
+    geom_col(fill = "red4") + 
+    geom_label(aes(label = Number),
+               show.legend = F) + 
+    facet_wrap(~comparison, ncol = 3,scales = "free") + 
+    theme(axis.text.x = element_text(angle = 90)) + 
+    labs(x = NULL, title = "Number of regulated events")
+```
+
+```{r}
+l <- list()
+for (i in 1:length(unique(dc1_sum$comparison))) {
+    tmp <- unique(dc1_sum$comparison)[[i]]
+    tmp <- dc1_sum[dc1_sum$comparison == tmp,]
+    tmp <- tmp[tmp$regulation == T,]
+    
+    l[[i]] <- ggplot(tmp, aes(y = AS_type, x = Number)) + 
+        geom_col(fill = "red4") + 
+        geom_label(aes(label = Number), position = position_dodge(width = 0.9),
+                   show.legend = F, size = 2.5, hjust = 0.9) + 
+        theme(axis.text.x = element_text(angle = 0)) +
+        labs(x = NULL, y = NULL, title = unique(dc1_sum$comparison)[[i]])
+}
+lapply(l, plot_right, panel_width = 3, panel_height = 3)
+```
+
+
+```{r}
+#| fig-height: 6
+#| fig-width: 7
+ggplot(dc1_sum, aes(y = AS_type, x = Number, fill = regulation)) + 
+    geom_col(position = "fill") + 
+    facet_wrap(~comparison, ncol = 2) + 
+    theme() + 
+    labs(x = NULL) + 
+    labs("Fraction") + 
+    coord_cartesian(xlim = c(0,0.1))
+```
+
+## dPSI of STM2457 significantly regulated intron retention events
+
+```{r}
+ir <- dc1_majiq$alternative_intron
+## remove the rows which have nan in STM vs DMSO
+ir_f <- ir[!is.nan(ir$STM.DMSO_probability_changing),]
+## keep one intron row for each modulize ID
+ir_f <- ir_f[grep("intron", ir_f$junction_name),]
+## order the IR events by STM.DMSO_probability_changing and keep only the one with highest changing prob
+ir_f <- ir_f[order(ir_f$STM.DMSO_probability_changing, decreasing = T),]
+ir_f <- ir_f %>% group_by(event_id) %>%
+    filter(row_number() == 1)
+ir_f_sig <- ir_f[which(ir_f$STM.DMSO_probability_changing > 0.9),]
+
+ecdf_fun <- ecdf(na.omit(ir_f_sig$STM.DMSO_median_dpsi))
+label_df <- ir_f_sig %>%
+    filter(gene_name %in% c("NCK1", "WTAP", "NSD1", "GLG1", "HOXA1")) %>%
+    mutate(ecdf_y = ecdf_fun(STM.DMSO_median_dpsi)) %>%
+    group_by(spliced_with_coord) %>%
+    filter(row_number() == 1)
+
+p <- ggplot(ir_f_sig, aes(x = STM.DMSO_median_dpsi)) + 
+    stat_ecdf() + 
+    geom_vline(xintercept = 0, linetype = 2) +
+    labs(y = "Accumulated fraction") +
+    geom_point(
+        data = label_df,
+        aes(y = ecdf_y),
+        color = "red",
+        size = 1
+    ) +
+    ggrepel::geom_label_repel(
+        data = label_df,
+        aes(y = ecdf_y, label = gene_name),
+        color = "red",
+        size = 2.5,
+        max.overlaps = Inf,
+        box.padding = 0.4,
+        min.segment.length = 0,
+        segment.color = "red"
+    )
+plot_right(p)
+```
+
+```{r}
+ir_f$sig_reg_STM <- case_when(ir_f$STM.DMSO_probability_changing > 0.9 ~ T,
+                              T ~ F)
+
+
+```
+
+
+## STM regulated IR events overlap to one m6A sites
+
+```{r}
+gr_stm <- ir_f
+gr_stm$start <- as.numeric(sub("-.*","", gr_stm$junction_coord))
+gr_stm$end <- as.numeric(sub(".*-","", gr_stm$junction_coord))
+
+gr_stm <- makeGRangesFromDataFrame(gr_stm, keep.extra.columns = T)
+saveRDS(gr_stm, "rds/gr_stm.rds")
+
+## read m6A sites
+eTAM_mature <- 
+    readRDS("~/Desktop/Project/Julian_lab/Peter/08 Slow m6A/rds/eTAM_mature_m6A_arbi.rds")
+
+gr_stm$over_mature_m6A <- (gr_stm+50) %over% eTAM_mature
+gr_stm$STM_Regulation <- case_when(gr_stm$STM.DMSO_probability_changing > 0.9 &
+                                           gr_stm$STM.DMSO_median_dpsi < 0 ~ "Down",
+                                       gr_stm$STM.DMSO_probability_changing > 0.9 &
+                                           gr_stm$STM.DMSO_median_dpsi > 0 ~ "Up",
+                                       TRUE ~ "No")
+p <- ggplot(as.data.frame(gr_stm), aes(x = STM_Regulation, fill = over_mature_m6A)) + 
+    geom_bar(position = "fill") + 
+    labs(y = "Fraction", x = "STM regulation IR events")
+plot_right(p)
+```
+
+```{r}
+eTAM_nascent <- readRDS("../02 m6A deposition before splicing/rds/m6A_tt_new.rds")
+gr_stm$over_nascent_m6A <- (gr_stm+50) %over% eTAM_nascent
+
+p <- ggplot(as.data.frame(gr_stm), aes(x = STM_Regulation, fill = over_nascent_m6A)) + 
+    geom_bar(position = "fill") + 
+    labs(y = "Fraction", x = "STM regulation IR events")
+plot_right(p)
+```
+
+
+# Intron retention changes upon STM2457 for introns with different half lives
+
+```{r}
+intron_hl <- readRDS("~/Desktop/Project/Julian_lab/m6A_splicing_deposition_code/04 Splicing speed and nuclear residence time/rds/gr_intron_HLs_3_timepoint_3_reps.rds")
+intron_hl <- intron_hl[intron_hl$weighted_rmse < 0.1]
+intron_hl <- intron_hl[intron_hl$half_life_min < max(intron_hl$half_life_min)]
+
+o <- findOverlaps(gr_stm, (intron_hl+30), type = "within", select = "first")
+gr_stm$intron_hls <- intron_hl$half_life_min[o]
+
+my_comparisons <- list(c("Down", "No"))
+
+p <- ggplot(as.data.frame(gr_stm[gr_stm$STM_Regulation != "Up" &
+                               !is.na(gr_stm$intron_hls)]), 
+       aes(x = STM_Regulation, y = log2(intron_hls))) + 
+    geom_boxplot(outlier.shape = NA) + 
+    stat_compare_means(comparisons = my_comparisons, label = "p.signif") + 
+    labs(title = "Intron HLS by Regulation", x = "STM Regulation", y = "log2(intron HLS)") + 
+    coord_cartesian(ylim = c(0,15))
+plot_right(p)
+```
+
+```{r}
+table(gr_stm$STM_Regulation[gr_stm$STM_Regulation != "Up" &
+                               !is.na(gr_stm$intron_hls)])
+```
+
+
+# Intron half lives and overlap to m6A for DC1 regulated introns
+
+```{r}
+## remove the rows which have nan in STM vs DMSO
+ir_dc1 <- ir[!is.nan(ir$STM.DMSO_probability_changing),]
+## keep one intron row for each modulize ID
+ir_dc1 <- ir_dc1[grep("intron", ir_dc1$junction_name),]
+## order the IR events by STM.DMSO_probability_changing and keep only the one with highest changing prob
+ir_dc1 <- ir_dc1[order(ir_dc1$STM.DMSO_probability_changing, decreasing = T),]
+ir_dc1 <- ir_dc1 %>% group_by(event_id) %>%
+    filter(row_number() == 1)
+ir_dc1_sig <- ir_dc1[which(ir_dc1$STM.DMSO_probability_changing > 0.9),]
+
+gr_dc1 <- ir_dc1
+gr_dc1$start <- as.numeric(sub("-.*","", gr_dc1$junction_coord))
+gr_dc1$end <- as.numeric(sub(".*-","", gr_dc1$junction_coord))
+
+gr_dc1 <- makeGRangesFromDataFrame(gr_dc1, keep.extra.columns = T)
+saveRDS(gr_dc1, "rds/gr_dc1.rds")
+
+gr_dc1$over_mature_m6A <- (gr_dc1+50) %over% eTAM_mature
+gr_dc1$dc1_Regulation <- case_when(gr_dc1$siDC1_DMSO.DMSO_probability_changing > 0.9 &
+                                           gr_dc1$siDC1_DMSO.DMSO_median_dpsi < 0 ~ "Down",
+                                       gr_dc1$siDC1_DMSO.DMSO_probability_changing > 0.9 &
+                                           gr_dc1$siDC1_DMSO.DMSO_median_dpsi > 0 ~ "Up",
+                                       TRUE ~ "No")
+
+o <- findOverlaps(gr_dc1, (intron_hl+30), type = "within", select = "first")
+gr_dc1$intron_hls <- intron_hl$half_life_min[o]
+
+my_comparisons <- list(c("Down", "No"),
+                       c("Up", "No"))
+
+p <- ggplot(as.data.frame(gr_dc1[!is.na(gr_dc1$intron_hls)]), 
+       aes(x = dc1_Regulation, y = log2(intron_hls))) + 
+    geom_boxplot(outlier.shape = NA) + 
+    stat_compare_means(comparisons = my_comparisons, label = "p.signif") + 
+    labs(title = "Intron HLS by Regulation", x = "dc1 Regulation", y = "log2(intron HLS)") + 
+    coord_cartesian(ylim = c(0,15))
+plot_right(p)
+```
+
+```{r}
+table(gr_dc1$dc1_Regulation[!is.na(gr_dc1$intron_hls)])
+```
+
+
+```{r}
+p <- ggplot(as.data.frame(gr_dc1), aes(x = dc1_Regulation, fill = over_mature_m6A)) + 
+    geom_bar(position = "fill") + 
+    labs(y = "Fraction", x = "DC1 regulation IR events")
+plot_right(p)
+```
+
+
+# dPSI correlation
+
+```{r}
+selected_junctions <- c("C1_C2", "C2_C1", "Distal", "E1_E2_J1", "C1_C2_intron", "C2_C1_intron")
+## select for interested junctions for all tables
+dc1_majiq_f <- lapply(dc1_majiq, function(x){
+    ## Filtering for certain junction events to make sure the dPSI direction is correct 
+    x <- x[x$junction_name %in% selected_junctions,]
+    return(x)
+})
+# write.xlsx(dc1_majiq_f$alternative_intron, "rds/dc1_majiq_IR.xlsx")
+```
+
+## STM vs STM in YTHDC1 KD
+
+```{r}
+## make plots
+list_plot <- list()
+for (i in seq_len(length(dc1_majiq_f))) {
+    tmp <- dc1_majiq_f[[i]]
+    tmp <- tmp[!is.na(tmp$STM.DMSO_probability_changing),]
+    tmp <- tmp[order(tmp$STM.DMSO_probability_changing, decreasing = T),]
+    tmp <- tmp %>% group_by(event_id) %>%
+        filter(row_number() == 1)
+    tmp$regulation <- case_when(tmp$STM.DMSO_probability_changing > 0.9 &
+                                    tmp$STM.DMSO_median_dpsi > 0 ~ "Up",
+                                tmp$STM.DMSO_probability_changing > 0.9 &
+                                    tmp$STM.DMSO_median_dpsi < 0 ~ "Down",
+                                T ~ "No")
+    list_plot[[i]] <- 
+        ggplot(tmp, aes(x = STM.DMSO_median_dpsi, y = siDC1_STM2457.siDC1_DMSO_median_dpsi)) + 
+        ggrastr::rasterise(geom_point(aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        ggrastr::rasterise(geom_point(data = tmp[tmp$regulation == "Up",],
+                                      aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        ggrastr::rasterise(geom_point(data = tmp[tmp$regulation == "Down",],
+                                      aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        scale_color_manual(values = c("Down" = "red3", "No" = "grey", "Up" = "blue3")) +
+        guides(color = guide_legend(override.aes = list(alpha = 0.5))) +
+        geom_abline(linetype = 2) +
+        labs(title = names(dc1_majiq_f)[[i]]) 
+}
+```
+
+### IR
+
+```{r}
+plot_right(list_plot[[6]], panel_width = 3, panel_height = 3)
+```
+
+### Cassette
+
+```{r}
+plot_right(list_plot[[7]], panel_width = 3, panel_height = 3)
+```
+
+## YTHDC1 KD vs YTHDC1 KD in STM
+
+
+```{r}
+## make plots
+list_plot <- list()
+for (i in seq_len(length(dc1_majiq_f))) {
+    tmp <- dc1_majiq_f[[i]]
+    tmp <- tmp[!is.na(tmp$siDC1_DMSO.DMSO_probability_changing),]
+    tmp <- tmp[order(tmp$siDC1_DMSO.DMSO_probability_changing, decreasing = T),]
+    tmp <- tmp %>% group_by(event_id) %>%
+        filter(row_number() == 1)
+    tmp$regulation <- case_when(tmp$siDC1_DMSO.DMSO_probability_changing > 0.9 &
+                                    tmp$siDC1_DMSO.DMSO_median_dpsi > 0 ~ "Up",
+                                tmp$siDC1_DMSO.DMSO_probability_changing > 0.9 &
+                                    tmp$siDC1_DMSO.DMSO_median_dpsi < 0 ~ "Down",
+                                T ~ "Not")
+    list_plot[[i]] <- 
+        ggplot(tmp, aes(x = siDC1_DMSO.DMSO_median_dpsi, y = siDC1_STM2457.STM_median_dpsi)) + 
+        ggrastr::rasterise(geom_point(aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        ggrastr::rasterise(geom_point(data = tmp[tmp$regulation == "Up",],
+                                      aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        ggrastr::rasterise(geom_point(data = tmp[tmp$regulation == "Down",],
+                                      aes(color = regulation), alpha = 1,size = 1 / ggplot2::.pt), dpi = 400) + 
+        scale_color_manual(values = c("Down" = "red3", "No" = "grey", "Up" = "blue3")) +
+        guides(color = guide_legend(override.aes = list(alpha = 0.5))) +
+        geom_abline(linetype = 2) +
+        labs(title = names(dc1_majiq_f)[[i]]) 
+}
+```
+
+### IR
+
+```{r}
+plot_right(list_plot[[6]], panel_width = 3, panel_height = 3)
+```
+
+### Cassette
+
+```{r}
+plot_right(list_plot[[7]], panel_width = 3, panel_height = 3)
+```
+
+## Data export
+
+```{r}
+#| eval: false
+
+tmp <- dc1_majiq$alternative_intron
+tmp <- tmp[which(tmp$STM.DMSO_probability_changing > 0.9),]
+write.xlsx(tmp, "rds/stm_majiq_IR.xlsx")
+
+tmp <- dc1_majiq$cassette
+tmp <- tmp[which(tmp$STM.DMSO_probability_changing > 0.9),]
+write.xlsx(tmp, "rds/stm_majiq_cassette.xlsx")
+
+tmp <- dc1_majiq$alternate_last_exon
+tmp <- tmp[which(tmp$STM.DMSO_probability_changing > 0.9),]
+write.xlsx(tmp, "rds/stm_majiq_last_exon.xlsx")
+
+tmp <- dc1_majiq$alt5prime
+tmp <- tmp[which(tmp$STM.DMSO_probability_changing > 0.9),]
+write.xlsx(tmp, "rds/stm_majiq_alt5prime.xlsx")
+
+
+```
+
+```{r}
+cassette <- dc1_majiq$cassette
+ir <- dc1_majiq$alternative_intron
+
+```
+
